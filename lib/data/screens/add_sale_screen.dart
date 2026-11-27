@@ -5,6 +5,7 @@ import 'package:intl/intl.dart';
 import 'package:printing/printing.dart';
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import '../constants/app_config.dart';
 import '../constants/constants.dart';
@@ -71,7 +72,7 @@ class AddSaleScreen extends GetView<SalesController> {
                           const SizedBox(height: 16),
                           _buildQuantitySection(),
                           const SizedBox(height: 12),
-                          _buildNotesSection(), // 👈 قسم ملاحظات السكر والنكهات السريعة
+                          _buildNotesSection(),
                           const SizedBox(height: 16),
                           _buildPriceCard(),
                           const SizedBox(height: 16),
@@ -400,7 +401,6 @@ class AddSaleScreen extends GetView<SalesController> {
     );
   }
 
-  // 📝 قسم الملاحظات والنكهات السريعة للمشروبات والآيس كريم
   Widget _buildNotesSection() {
     final cat = controller.selectedCategory.value?.trim().toLowerCase() ?? '';
     final prodName = controller.products
@@ -613,12 +613,20 @@ class AddSaleScreen extends GetView<SalesController> {
                   if (controller.cartItems.isNotEmpty) {
                     List<CartItem> itemsToPrint = List.from(controller.cartItems);
                     double total = controller.orderTotal;
+                    bool isNewTableSession = tableNum != null && controller.currentTableOrders.isEmpty;
 
                     bool success = await controller.saveCartOrAddToTable(currentUser['id']);
 
                     if (success) {
                       await controller.loadBusyTables();
-                      await _printInvoice(itemsToPrint, total, copyCount: 1, isKitchenCopyOnly: true);
+                      int orderNumber = await _getOrderNumber(tableNum, isNewTableSession: isNewTableSession);
+                      await _printInvoice(
+                        itemsToPrint,
+                        total,
+                        orderNumber: orderNumber,
+                        copyCount: 1,
+                        isKitchenCopyOnly: true,
+                      );
                     }
                   } else {
                     AppSnackbar.warning("لا توجد منتجات للحفظ والطباعة");
@@ -673,15 +681,25 @@ class AddSaleScreen extends GetView<SalesController> {
 
               if (allItemsToPrint.isNotEmpty) {
                 double totalAmount = allItemsToPrint.fold(0.0, (sum, item) => sum + item.total);
+                bool isNewTableSession = tableNum != null && controller.currentTableOrders.isEmpty;
 
                 if (controller.cartItems.isNotEmpty) {
                   await controller.saveCartOrAddToTable(currentUser['id']);
                 }
 
-                await _printInvoice(allItemsToPrint, totalAmount, copyCount: 2, isKitchenCopyOnly: false);
+                int orderNumber = await _getOrderNumber(tableNum, isNewTableSession: isNewTableSession);
+
+                await _printInvoice(
+                  allItemsToPrint,
+                  totalAmount,
+                  orderNumber: orderNumber,
+                  copyCount: 2,
+                  isKitchenCopyOnly: false,
+                );
 
                 if (tableNum != null) {
                   await controller.checkoutAndGetTableOrders(tableNum, currentUser['id']);
+                  await _clearTableOrderNumber(tableNum);
                   await controller.loadBusyTables();
                 } else {
                   controller.cartItems.clear();
@@ -702,9 +720,83 @@ class AddSaleScreen extends GetView<SalesController> {
     );
   }
 
+  // 🔢 توليد رقم أوردر تسلسلي (1، 2، 3...) لكل وردية
+  Future<int> _getOrderNumber(int? tableNum, {bool isNewTableSession = false}) async {
+    final db = await controller.dbHelper.database;
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS shift_order_counters (
+        shift_id INTEGER PRIMARY KEY,
+        last_order_number INTEGER NOT NULL DEFAULT 0
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS table_order_numbers (
+        table_number INTEGER PRIMARY KEY,
+        order_number INTEGER NOT NULL
+      )
+    ''');
+
+    if (tableNum != null && !isNewTableSession) {
+      final existing = await db.query(
+        'table_order_numbers',
+        where: 'table_number = ?',
+        whereArgs: [tableNum],
+      );
+      if (existing.isNotEmpty) {
+        return (existing.first['order_number'] as num).toInt();
+      }
+    }
+
+    int shiftId = await controller.dbHelper.getOpenShiftId() ?? 0;
+
+    final rows = await db.query(
+      'shift_order_counters',
+      where: 'shift_id = ?',
+      whereArgs: [shiftId],
+    );
+
+    int nextNumber = 1;
+    if (rows.isNotEmpty) {
+      nextNumber = ((rows.first['last_order_number'] as num?)?.toInt() ?? 0) + 1;
+      await db.update(
+        'shift_order_counters',
+        {'last_order_number': nextNumber},
+        where: 'shift_id = ?',
+        whereArgs: [shiftId],
+      );
+    } else {
+      await db.insert('shift_order_counters', {
+        'shift_id': shiftId,
+        'last_order_number': nextNumber,
+      });
+    }
+
+    if (tableNum != null) {
+      await db.insert(
+        'table_order_numbers',
+        {'table_number': tableNum, 'order_number': nextNumber},
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    }
+
+    return nextNumber;
+  }
+
+  Future<void> _clearTableOrderNumber(int tableNum) async {
+    final db = await controller.dbHelper.database;
+    await db.delete(
+      'table_order_numbers',
+      where: 'table_number = ?',
+      whereArgs: [tableNum],
+    );
+  }
+
   Future<void> _printInvoice(
       List<CartItem> items,
       double total, {
+        required int orderNumber,
         required int copyCount,
         bool isKitchenCopyOnly = false,
       }) async {
@@ -754,7 +846,21 @@ class AddSaleScreen extends GetView<SalesController> {
                       style: pw.TextStyle(font: arabicFont, fontSize: 14, fontWeight: pw.FontWeight.bold),
                     ),
                   ),
-                  pw.SizedBox(height: 3),
+                  pw.SizedBox(height: 4),
+                  pw.Center(
+                    child: pw.Container(
+                      padding: const pw.EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+                      decoration: pw.BoxDecoration(
+                        border: pw.Border.all(width: 1.2),
+                        borderRadius: pw.BorderRadius.circular(4),
+                      ),
+                      child: pw.Text(
+                        'رقم الأوردر: $orderNumber',
+                        style: pw.TextStyle(font: arabicFont, fontSize: 14, fontWeight: pw.FontWeight.bold),
+                      ),
+                    ),
+                  ),
+                  pw.SizedBox(height: 4),
                   pw.Center(
                     child: pw.Text(
                       baseTableHeader,
@@ -806,16 +912,15 @@ class AddSaleScreen extends GetView<SalesController> {
     try {
       await Printing.layoutPdf(
         onLayout: (format) async => pdf.save(),
-        name: 'receipt_${DateTime.now().millisecondsSinceEpoch}',
+        name: 'receipt_${orderNumber}_${DateTime.now().millisecondsSinceEpoch}',
         format: customRoll80,
       );
-      AppSnackbar.success("تمت الطباعة بنجاح");
+      AppSnackbar.success("تمت الطباعة بنجاح (أوردر رقم $orderNumber)");
     } catch (e) {
       AppSnackbar.error("تأكد من توصيل الطابعة الحرارية وتعيينها كافتراضية");
     }
   }
 
-  // 📝 صياغة سطر الفاتورة مع دمج الملاحظة المرفقة (سكر / نكهة)
   String _formatItemDescription(CartItem item) {
     final name = item.productName.replaceAll('بن', '').trim();
     final qty = item.quantity;
