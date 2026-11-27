@@ -16,9 +16,9 @@ class ShiftReportController extends GetxController {
   final _expenseRepo = ExpensesRepository();
   final dbHelper = DatabaseHelper.instance;
 
-  var reportData = <Map<String, dynamic>>[].obs;
-  var shifts = <Map<String, dynamic>>[].obs;
-  var shiftExpenses = <Map<String, dynamic>>[].obs;
+  var reportData = <dynamic>[].obs;
+  var shifts = <dynamic>[].obs;
+  var shiftExpenses = <dynamic>[].obs;
 
   var isLoading = true.obs;
   var isLoadingMore = false.obs;
@@ -213,7 +213,7 @@ class ShiftReportController extends GetxController {
     }
   }
 
-  // 🖨️ دالة طباعة تقرير إغلاق الوردية الحراري (80mm)
+  // 🖨️ دالة طباعة تقرير إغلاق الوردية الحراري (80mm) - شاملة لكل الأصناف دون استثناء
   Future<void> printShiftThermalReport(String currentUserName) async {
     if (selectedShiftId.value == null) {
       AppSnackbar.warning("يرجى اختيار وردية أولاً");
@@ -231,16 +231,16 @@ class ShiftReportController extends GetxController {
         shiftTypeStr = shiftData.first['type'] == 'morning' ? "صباحي ☀️" : "مسائي 🌙";
       }
 
-      // 2. جلب مبيعات الأصناف التجميعية للشيفت
+      // 2. جلب كل مبيعات الوردية غير الملغاة (LEFT JOIN لضمان عدم سقوط أي صنف)
       final productsSummary = await db.rawQuery('''
         SELECT 
-          p.name AS product_name,
+          COALESCE(p.name, 'منتج غير محدد') AS product_name,
           SUM(s.quantity) AS total_quantity,
-          SUM(s.quantity * s.unit_price) AS total_sales
+          SUM(COALESCE(s.total_amount, s.quantity * s.unit_price)) AS total_sales
         FROM sales s
-        JOIN products p ON s.product_id = p.id
-        WHERE s.shift_id = ? AND s.status = 'active'
-        GROUP BY s.product_id, p.name
+        LEFT JOIN products p ON s.product_id = p.id
+        WHERE s.shift_id = ? AND (s.status IS NULL OR s.status != 'cancelled')
+        GROUP BY COALESCE(p.name, 'منتج #' || s.product_id)
         ORDER BY total_quantity DESC
       ''', [shiftId]);
 
@@ -254,91 +254,90 @@ class ShiftReportController extends GetxController {
 
       const customRoll80 = PdfPageFormat(
         72 * PdfPageFormat.mm,
-        double.infinity,
-        marginTop: 0,
-        marginBottom: 0,
-        marginLeft: 0,
-        marginRight: 0,
+        297 * PdfPageFormat.mm,
+        marginTop: 4 * PdfPageFormat.mm,
+        marginBottom: 4 * PdfPageFormat.mm,
+        marginLeft: 5 * PdfPageFormat.mm,
+        marginRight: 5 * PdfPageFormat.mm,
       );
 
       final pdf = pw.Document();
 
       pdf.addPage(
-        pw.Page(
+        pw.MultiPage(
           pageFormat: customRoll80,
-          build: (context) => pw.Directionality(
-            textDirection: pw.TextDirection.rtl,
-            child: pw.Padding(
-              padding: const pw.EdgeInsets.symmetric(
-                horizontal: 6 * PdfPageFormat.mm,
-                vertical: 4 * PdfPageFormat.mm,
-              ),
-              child: pw.Column(
-                crossAxisAlignment: pw.CrossAxisAlignment.start,
-                children: [
-                  pw.Center(
-                    child: pw.Text(
-                      'كافيه كراميل',
-                      style: pw.TextStyle(font: arabicFont, fontSize: 15, fontWeight: pw.FontWeight.bold),
-                    ),
-                  ),
-                  pw.SizedBox(height: 3),
-                  pw.Center(
-                    child: pw.Text(
-                      'تقرير إغلاق الوردية ($shiftTypeStr)',
-                      style: pw.TextStyle(font: arabicFont, fontSize: 13, fontWeight: pw.FontWeight.bold),
-                    ),
-                  ),
-                  pw.SizedBox(height: 6),
-                  pw.Text('التاريخ: $dateStr  |  الوقت: $timeStr', style: pw.TextStyle(font: arabicFont, fontSize: 9)),
-                  pw.Text('المسؤول: $currentUserName', style: pw.TextStyle(font: arabicFont, fontSize: 9)),
-                  pw.Divider(thickness: 1),
-
-                  // 💵 الملخص المالي
-                  pw.Text('الملخص المالي:', style: pw.TextStyle(font: arabicFont, fontWeight: pw.FontWeight.bold, fontSize: 11)),
-                  pw.SizedBox(height: 4),
-                  _buildPdfRow('إجمالي المبيعات:', '${totalSum.value.toStringAsFixed(2)} ج.م', arabicFont),
-                  _buildPdfRow('المصروفات النقدية:', '${totalExpensesSum.value.toStringAsFixed(2)} ج.م', arabicFont),
-                  _buildPdfRow('الصافي بالصندوق:', '${finalNetCash.value.toStringAsFixed(2)} ج.م', arabicFont, isBold: true),
-                  _buildPdfRow('عدد الطلبات:', '${ordersCount.value} طلب', arabicFont),
-
-                  pw.Divider(thickness: 1),
-
-                  // 📦 تفاصيل مبيعات الأصناف التجميعية
-                  pw.Text('تفاصيل مبيعات الأصناف:', style: pw.TextStyle(font: arabicFont, fontWeight: pw.FontWeight.bold, fontSize: 11)),
-                  pw.SizedBox(height: 6),
-
-                  if (productsSummary.isEmpty)
-                    pw.Text('لا توجد مبيعات في هذا الشيفت', style: pw.TextStyle(font: arabicFont, fontSize: 9))
-                  else
-                    ...productsSummary.map((item) {
-                      final name = (item['product_name'] ?? '').toString().replaceAll('بن', '').trim();
-                      final qty = (item['total_quantity'] as num).toDouble();
-                      final qtyStr = qty % 1 == 0 ? qty.toInt().toString() : qty.toStringAsFixed(1);
-                      final amount = (item['total_sales'] as num).toDouble().toStringAsFixed(0);
-
-                      return pw.Padding(
-                        padding: const pw.EdgeInsets.symmetric(vertical: 2),
-                        child: pw.Row(
-                          mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
-                          children: [
-                            pw.Text('$qtyStr $name', style: pw.TextStyle(font: arabicFont, fontSize: 10)),
-                            pw.Text('$amount ج', style: pw.TextStyle(font: arabicFont, fontSize: 10, fontWeight: pw.FontWeight.bold)),
-                          ],
-                        ),
-                      );
-                    }),
-
-                  pw.Divider(thickness: 1),
-                  pw.SizedBox(height: 6),
-                  pw.Center(
-                    child: pw.Text('نهاية تقرير الوردية', style: pw.TextStyle(font: arabicFont, fontSize: 9)),
-                  ),
-                  pw.SizedBox(height: 25 * PdfPageFormat.mm),
-                ],
+          textDirection: pw.TextDirection.rtl,
+          build: (context) => [
+            pw.Center(
+              child: pw.Text(
+                'كافيه كراميل',
+                style: pw.TextStyle(font: arabicFont, fontSize: 15, fontWeight: pw.FontWeight.bold),
               ),
             ),
-          ),
+            pw.SizedBox(height: 3),
+            pw.Center(
+              child: pw.Text(
+                'تقرير إغلاق الوردية ($shiftTypeStr)',
+                style: pw.TextStyle(font: arabicFont, fontSize: 13, fontWeight: pw.FontWeight.bold),
+              ),
+            ),
+            pw.SizedBox(height: 6),
+            pw.Text('التاريخ: $dateStr  |  الوقت: $timeStr', style: pw.TextStyle(font: arabicFont, fontSize: 9)),
+            pw.Text('المسؤول: $currentUserName', style: pw.TextStyle(font: arabicFont, fontSize: 9)),
+            pw.Divider(thickness: 1),
+
+            // 💵 الملخص المالي
+            pw.Text('الملخص المالي:', style: pw.TextStyle(font: arabicFont, fontWeight: pw.FontWeight.bold, fontSize: 11)),
+            pw.SizedBox(height: 4),
+            _buildPdfRow('إجمالي المبيعات:', '${totalSum.value.toStringAsFixed(2)} ج.م', arabicFont),
+            _buildPdfRow('المصروفات النقدية:', '${totalExpensesSum.value.toStringAsFixed(2)} ج.م', arabicFont),
+            _buildPdfRow('الصافي بالصندوق:', '${finalNetCash.value.toStringAsFixed(2)} ج.م', arabicFont, isBold: true),
+            _buildPdfRow('عدد الطلبات:', '${ordersCount.value} طلب', arabicFont),
+
+            pw.Divider(thickness: 1),
+
+            // 📦 تفاصيل مبيعات الأصناف التجميعية
+            pw.Text(
+              'تفاصيل مبيعات الأصناف (${productsSummary.length} صنف):',
+              style: pw.TextStyle(font: arabicFont, fontWeight: pw.FontWeight.bold, fontSize: 11),
+            ),
+            pw.SizedBox(height: 6),
+
+            if (productsSummary.isEmpty)
+              pw.Text('لا توجد مبيعات في هذا الشيفت', style: pw.TextStyle(font: arabicFont, fontSize: 9))
+            else
+              ...productsSummary.map((item) {
+                final rawName = (item['product_name'] ?? '').toString().trim();
+                final name = rawName.startsWith('بن ') ? rawName.substring(3).trim() : rawName;
+                final qty = (item['total_quantity'] as num).toDouble();
+                final qtyStr = qty % 1 == 0 ? qty.toInt().toString() : qty.toStringAsFixed(2);
+                final amount = (item['total_sales'] as num).toDouble().toStringAsFixed(0);
+
+                return pw.Padding(
+                  padding: const pw.EdgeInsets.symmetric(vertical: 2),
+                  child: pw.Row(
+                    mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                    children: [
+                      pw.Expanded(
+                        child: pw.Text('$qtyStr $name', style: pw.TextStyle(font: arabicFont, fontSize: 10)),
+                      ),
+                      pw.SizedBox(width: 6),
+                      pw.Text(
+                        '$amount ج',
+                        style: pw.TextStyle(font: arabicFont, fontSize: 10, fontWeight: pw.FontWeight.bold),
+                      ),
+                    ],
+                  ),
+                );
+              }),
+
+            pw.Divider(thickness: 1),
+            pw.SizedBox(height: 6),
+            pw.Center(
+              child: pw.Text('نهاية تقرير الوردية', style: pw.TextStyle(font: arabicFont, fontSize: 9)),
+            ),
+            pw.SizedBox(height: 15 * PdfPageFormat.mm),
+          ],
         ),
       );
 
@@ -369,5 +368,4 @@ class ShiftReportController extends GetxController {
       ),
     );
   }
-
 }
